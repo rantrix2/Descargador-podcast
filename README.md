@@ -7,6 +7,8 @@
 
 Aplicación de escritorio para guardar en tu equipo canales, listas y episodios sueltos de
 [iVoox](https://www.ivoox.com). Pensada para Windows.
+Pero si tienes conexion por favor reproducelos desde ivoox para mantener el apoyo a los canales mediante visitas.
+Este proyecto empezó como un proyecto personal para mantener copias de seguridad para que nuestros podcast favoritos no terminen en el olvido 
 
 > Proyecto personal, **no afiliado a iVoox**.
 
