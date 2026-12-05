@@ -9,15 +9,25 @@ __pycache__/
 .venv/
 venv/
 
-# Copias y versiones antiguas
-*.bak
+# Sesión y cookies: NUNCA subir
+sesion.dat
+config.json
+cookies*.txt
+cookies*.json
 
-# Restos de descargas
-*.part
+# Descargas y archivos generados
 *.mp3
+*.part
+*.part.url
 .ivoox_descargados.txt
+.ivoox_episodios.json
+ivoox_descarga.log
+episodios.xlsx
+episodios.csv
+portadas/
 
-# Sistema
+# Copias y sistema
+*.bak
 Thumbs.db
 desktop.ini
 .DS_Store
