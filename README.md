@@ -28,12 +28,18 @@ Este proyecto empezó como un proyecto personal para mantener copias de segurida
 - Pausar, continuar, finalizar y *Reintentar fallidos*.
 - No deja MP3 a medias: descarga a un `.part` y lo renombra al terminar.
 
+**Ritmo y apagado**
+- *Espera entre episodios*: descarga uno, espera el tiempo que elijas (30 s, 2 min, 10 min… o el
+  que escribas) y sigue con el siguiente. Se puede cambiar durante la descarga.
+- *Al terminar*: no hacer nada, **apagar** o **hibernar** el equipo, con una cuenta atrás de
+  60 segundos para cancelar. Si pulsas *Finalizar*, no se apaga. Siempre vuelve a «No hacer nada»
+  al abrir el programa. Para hibernar, Windows debe tenerlo activado (`powercfg /h on`).
+
 **Tu biblioteca**
 - Vista previa con portada, autor y número de episodios.
 - *Biblioteca* con tus canales y listas, y búsqueda de novedades con un clic.
-- Espera configurable entre episodios y opción de apagar o hibernar al terminar.
 - *Completar datos*: rellena desde iVoox lo que falte en la lista, sin volver a descargar audio.
-- Lista `episodios.xlsx` con portadas, fechas, duración, estado, enlaces y la descripción de cada episodio.
+- Lista `episodios.xlsx` con portadas, fechas, duración, estado, enlaces y la descripción completa de cada episodio.
 - Etiquetas ID3 y carátula; numeración y fecha opcionales en el nombre del archivo.
 
 **Episodios para mecenas**
@@ -89,6 +95,14 @@ La contraseña la escribes allí: el programa no la ve ni la guarda.
 Como alternativa puedes cargar las cookies con **Importar** (desde el navegador),
 **Pegar…** o **Archivo…**.
 
+### Completar datos de la lista
+
+Si tienes canales descargados con una versión anterior (o episodios con huecos en el Excel),
+pulsa **🧩 Completar datos del Excel** en *Descargar*, o **Completar datos** en la tarjeta del canal
+en la *Biblioteca*. El programa abre en iVoox la ficha de cada episodio incompleto y rellena lo que
+falte (título, fecha, duración, descripción, portada…) **sin volver a descargar el audio** y sin
+cambiar lo que ya estaba escrito. Cierra el Excel antes de pulsarlo.
+
 ## Qué se guarda y dónde
 
 En cada carpeta de descarga:
@@ -109,14 +123,15 @@ DPAPI para tu usuario; en otros sistemas, **sin cifrar**, con permisos solo para
 
 ## Crear el ejecutable
 
-En Windows, haz doble clic en `construir.bat`, o ejecuta:
+En Windows, haz doble clic en `construir.bat`: comprueba que tienes Python 3.10 o superior,
+instala las dependencias y compila. O ejecuta a mano:
 
 ```bash
 pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm podarca.spec
 ```
 
-El resultado queda en `dist/PodArca.exe`.
+El resultado queda en `dist/PodArca.exe`. Publícalo en una *Release* de GitHub; no lo subas al repositorio.
 
 ## Problemas frecuentes
 
