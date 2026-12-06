@@ -31,7 +31,9 @@ Este proyecto empezó como un proyecto personal para mantener copias de segurida
 **Tu biblioteca**
 - Vista previa con portada, autor y número de episodios.
 - *Biblioteca* con tus canales y listas, y búsqueda de novedades con un clic.
-- Lista `episodios.xlsx` con portadas, fechas, duración, estado y enlaces.
+- Espera configurable entre episodios y opción de apagar o hibernar al terminar.
+- *Completar datos*: rellena desde iVoox lo que falte en la lista, sin volver a descargar audio.
+- Lista `episodios.xlsx` con portadas, fechas, duración, estado, enlaces y la descripción de cada episodio.
 - Etiquetas ID3 y carátula; numeración y fecha opcionales en el nombre del archivo.
 
 **Episodios para mecenas**

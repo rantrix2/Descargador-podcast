@@ -1,5 +1,11 @@
 # Historial de cambios
 
+## 1.1
+- Espera configurable entre episodios.
+- Apagar o hibernar el equipo al terminar, con cuenta atrás para cancelar.
+- La lista de episodios incluye la descripción completa de cada episodio.
+- Botón *Completar datos*: va a iVoox y rellena lo que falte en la lista, sin descargar audio.
+
 ## 1.0
 Primera versión de **PodArca**.
 

@@ -1,5 +1,5 @@
 """
-PodArca 1.0 — descargador de iVoox: canales completos, listas y episodios sueltos.
+PodArca 1.1 — descargador de iVoox: canales completos, listas y episodios sueltos.
 "Tus podcasts, a salvo."
 
 Requisitos:  pip install -r requirements.txt
@@ -14,6 +14,7 @@ import os
 import queue
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -90,11 +91,13 @@ ARCHIVO_DATOS = ".ivoox_episodios.json"   # datos de la lista (el Excel se gener
 CARPETA_PORTADAS = "portadas"
 PORTADA_CANAL = "_canal.jpg"          # portada del propio canal (para la Biblioteca)
 CAMPOS = ["Número", "Título", "Fecha publicación", "Duración", "Mecenas", "Estado", "Detalle", "Archivo",
-          "Portada", "URL portada", "URL episodio", "ID iVoox"]
+          "Portada", "URL portada", "URL episodio", "ID iVoox", "Descripción"]
 ESTADO_OK = "Descargado"
 ESTADO_FALLIDO = "Descarga fallida"
 ESTADO_SIN_ACCESO = "Sin acceso (mecenas)"
 SIN_PORTADA = "(sin portada)"
+SIN_DESCRIPCION = "(sin descripción)"
+MAX_CELDA = 32767                     # máximo de caracteres de una celda de Excel
 MECENAS_SI = "Sí"
 MECENAS_BLOQUEADO = "Sí 🔒 requiere mecenas"
 AVISO_SIN_SESION = ("Episodio exclusivo para mecenas: no se ha descargado porque no había sesión "
@@ -621,6 +624,68 @@ def _hora_espana(anio, mes, dia, hora, minuto):
     return utc + datetime.timedelta(hours=2 if verano else 1)
 
 
+def _texto_plano(texto):
+    """Quita el HTML de una descripción conservando los párrafos y las direcciones de los enlaces."""
+    texto = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
+    if re.search(r"</?(a|p|br|div|span|b|i|em|strong|ul|ol|li)\b[^>]*>", texto, re.I):
+        texto = re.sub(r"(?i)<br\s*/?>|</(p|div|li)>", "\n", texto)
+        soup = BeautifulSoup(texto, "html.parser")
+        for a in soup.find_all("a", href=True):
+            visible, href = a.get_text(strip=True), a["href"].strip()
+            sin_esquema = re.sub(r"^https?://(www\.)?", "", href).rstrip("/")
+            if href.startswith("http") and re.sub(r"^https?://(www\.)?|/$", "", visible) not in sin_esquema:
+                a.append(f" ({href})")
+        texto = soup.get_text()
+    texto = re.sub(r"[\x00-\x08\x0b-\x1f]", "", texto.replace("\xa0", " "))   # Excel no los admite
+    texto = re.sub(r"[ \t]+\n", "\n", texto)
+    return re.sub(r"\n{3,}", "\n\n", texto).strip()
+
+
+def extraer_descripcion(html):
+    """
+    Descripción completa del episodio, con los enlaces que iVoox añade antes y después.
+    Devuelve "" si el episodio no tiene, o None si la página no permite saberlo.
+    """
+    try:
+        cuerpo, valores = leer_nuxt(html or "")
+    except ValueError:
+        cuerpo, valores = None, {}
+    pos = cuerpo.find("audio:{id:") if cuerpo else -1
+    if pos >= 0:
+        fin = _cerrar(cuerpo, pos + len("audio:"), "{", "}")
+        audio = cuerpo[pos:fin] if fin > 0 else cuerpo[pos:]
+
+        def campo(nombre):
+            m = re.search(r"[{,]" + nombre + r":" + RE_VALOR_JS, audio)
+            v = _resolver(m.group(1), valores) if m else None
+            return v if isinstance(v, str) else ""
+
+        def enlaces(nombre):
+            m = re.search(r"[{,]" + nombre + r":\[", audio)
+            if not m:
+                return []
+            ini = m.end() - 1
+            dentro = audio[ini + 1:max(ini + 1, _cerrar(audio, ini, "[", "]"))]
+            vals = [_resolver(t, valores) for t in re.findall(RE_VALOR_JS, dentro)]
+            return [v for v in vals if isinstance(v, str)]
+
+        partes = enlaces("preDescriptionLinks") + [campo("description")] + enlaces("postDescriptionLinks")
+        return "\n\n".join(t for t in (_texto_plano(p) for p in partes) if t)
+
+    # de reserva: los datos estructurados (JSON-LD) de la página
+    soup = BeautifulSoup(html or "", "html.parser")
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            datos = json.loads(script.string or "", strict=False)
+        except ValueError:
+            continue
+        nodos = datos.get("@graph", [datos]) if isinstance(datos, dict) else datos
+        for nodo in nodos if isinstance(nodos, list) else []:
+            if isinstance(nodo, dict) and nodo.get("@type") == "PodcastEpisode" and nodo.get("description"):
+                return _texto_plano(str(nodo["description"]))
+    return None
+
+
 def extraer_info_episodio(html, audio_id, titulo_provisional):
     """
     Título, fecha (AAAA-MM-DD), duración (segundos), portada y si es de pago/muestra,
@@ -628,7 +693,7 @@ def extraer_info_episodio(html, audio_id, titulo_provisional):
     etiquetas visibles de la página.
     """
     info = {"titulo": None, "fecha": None, "duracion": None, "imagen": None,
-            "de_pago": False, "muestra": False, "podcast": None}
+            "de_pago": False, "muestra": False, "podcast": None, "descripcion": None}
     if not html:
         info["titulo"] = titulo_provisional or f"audio_{audio_id}"
         return info
@@ -681,6 +746,9 @@ def extraer_info_episodio(html, audio_id, titulo_provisional):
         info["podcast"] = prm["data-prm-podname"].strip()
     info["de_pago"] = nuxt.get("audioPaid") is True
     info["muestra"] = nuxt.get("isSample") is True
+    descripcion = extraer_descripcion(html)
+    if descripcion is not None:
+        info["descripcion"] = descripcion[:MAX_CELDA] or SIN_DESCRIPCION
     return info
 
 
@@ -917,6 +985,54 @@ def leer_entero(texto, nombre):
     return int(texto)
 
 
+ESPERAS = ["Sin espera", "30 s", "1 min", "2 min", "5 min", "10 min"]
+AL_TERMINAR = ["No hacer nada", "Apagar", "Hibernar"]
+CUENTA_ATRAS = 60                     # segundos para cancelar antes de apagar o hibernar
+
+
+def leer_espera(texto):
+    """Segundos de espera entre episodios: «Sin espera», «30 s», «2 min» o un número de minutos."""
+    t = (texto or "").strip().lower().replace(",", ".")
+    if t in ("", "sin espera"):
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|seg|segundos?|m|min|minutos?|h|horas?)?", t)
+    if not m:
+        raise ValueError(f"Espera no válida: «{texto}». Escribe los minutos (p. ej. 2) o «30 s».")
+    unidad = (m.group(2) or "min")[0]
+    segundos = int(round(float(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[unidad]))
+    if segundos > 24 * 3600:
+        raise ValueError("La espera entre episodios no puede pasar de 24 horas.")
+    return segundos
+
+
+def orden_de_energia(accion):
+    """Comando del sistema para «Apagar» o «Hibernar»."""
+    apagar = accion == "Apagar"
+    if sys.platform == "win32":
+        return ["shutdown", "/s", "/t", "0"] if apagar else ["shutdown", "/h"]
+    if sys.platform == "darwin":
+        return (["osascript", "-e", 'tell application "System Events" to shut down'] if apagar
+                else ["pmset", "sleepnow"])
+    return ["systemctl", "poweroff" if apagar else "hibernate"]
+
+
+def apagar_o_hibernar(accion):
+    extra = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # sin ventana de consola
+    r = subprocess.run(orden_de_energia(accion), capture_output=True, timeout=60, **extra)
+    if r.returncode != 0:
+        detalle = (r.stderr or r.stdout or b"").decode("cp850" if sys.platform == "win32" else "utf-8",
+                                                       "replace").strip()
+        raise OSError(detalle or f"el sistema devolvió el código {r.returncode}")
+
+
+def mantener_despierto(activar):
+    """En Windows, evita que el equipo se suspenda solo mientras este hilo está trabajando."""
+    if sys.platform == "win32":
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if activar else 0))
+
+
 def formato_duracion(segundos):
     try:
         s = int(segundos)
@@ -1004,7 +1120,7 @@ class IndiceEpisodios:
         if not f:
             return False
         portada = f["Portada"] if con_portada else (f["Portada"] or f["URL portada"])
-        return bool(f["Estado"] == ESTADO_OK and f["Título"] and f["Duración"]
+        return bool(f["Estado"] == ESTADO_OK and f["Título"] and f["Duración"] and f["Descripción"]
                     and (f["Fecha publicación"] or f["Archivo"]) and portada)
 
     def anotar(self, audio_id, **campos):
@@ -1086,7 +1202,7 @@ class IndiceEpisodios:
         ws.title = "Episodios"
         columnas = [("Portada", 13), ("Nº", 6), ("Título", 58), ("Fecha publicación", 18),
                     ("Duración", 10), ("Mecenas", 22), ("Estado", 20), ("Detalle", 32), ("Archivo", 45),
-                    ("ID iVoox", 12)]
+                    ("Descripción", 90), ("ID iVoox", 12)]
         cabecera = (Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="4F4F4F"))
         for col, (nombre, ancho) in enumerate(columnas, start=1):
             celda = ws.cell(row=1, column=col, value=nombre)
@@ -1106,11 +1222,17 @@ class IndiceEpisodios:
             except ValueError:
                 pass
             dur = int(f["Duración"]) if f["Duración"].isdigit() else None
+            descripcion = "" if f["Descripción"] == SIN_DESCRIPCION else f["Descripción"]
             valores = [None, int(f["Número"]) if f["Número"].isdigit() else f["Número"],
                        f["Título"], fecha or None, dur / 86400 if dur else None, f["Mecenas"],
-                       f["Estado"], f["Detalle"], f["Archivo"], f["ID iVoox"]]
+                       f["Estado"], f["Detalle"], f["Archivo"], descripcion or None, f["ID iVoox"]]
             for col, valor in enumerate(valores, start=1):
                 ws.cell(row=r, column=col, value=valor).alignment = centrado
+            if descripcion:
+                celda = ws.cell(row=r, column=10)
+                celda.data_type = "s"                   # aunque empiece por «=», es texto
+                celda.alignment = Alignment(vertical="top", wrap_text=True)
+                ws.row_dimensions[r].height = LADO_MINIATURA * 0.75 + 4   # que no se dispare la fila
             if isinstance(fecha, datetime.date):
                 ws.cell(row=r, column=4).number_format = "DD/MM/YYYY"
             if dur:
@@ -1148,7 +1270,7 @@ class IndiceEpisodios:
                 ws.row_dimensions[r].height = LADO_MINIATURA * 0.75 + 4   # píxeles → puntos
             elif f["URL portada"]:                      # sin imagen local: enlace a la portada
                 ws.cell(row=r, column=1, value="ver").hyperlink = f["URL portada"]
-        ws.auto_filter.ref = f"A1:J{max(ws.max_row, 2)}"
+        ws.auto_filter.ref = f"A1:K{max(ws.max_row, 2)}"
 
         res = wb.create_sheet("Resumen")
         res.column_dimensions["A"].width = 28
@@ -1172,7 +1294,10 @@ class DescargadorCanal:
     def __init__(self, url_canal, destino, notificar, stop_event, pause_event,
                  numerar=False, cookies=None, fechar=False, etiquetar=True,
                  trabajos=None, nombre_canal="", portadas=True, solo_novedades=False,
-                 tipo="canal", urls_episodios=None, filtro=None, motivo="reintento"):
+                 tipo="canal", urls_episodios=None, filtro=None, motivo="reintento",
+                 pausa_entre=0, reloj=None):
+        self.pausa_entre = pausa_entre      # segundos entre una descarga y la siguiente
+        self.reloj = {} if reloj is None else reloj   # fin de la última descarga (común a la cola)
         self.url_canal = url_canal
         self.tipo = tipo                    # "canal", "lista" o "episodios" (sueltos)
         self.urls_episodios = list(urls_episodios or [])
@@ -1233,6 +1358,25 @@ class DescargadorCanal:
         while time.monotonic() < fin:
             self.punto_control()
             time.sleep(0.2)
+
+    def esperar_turno(self):
+        """Espera el tiempo elegido desde que acabó la descarga anterior. Se puede cambiar sobre la marcha."""
+        fin_anterior = self.reloj.get("fin")
+        if fin_anterior is None or time.monotonic() >= fin_anterior + self.pausa_entre:
+            return
+        self.log(f"   ⏳ Esperando {formato_duracion(self.pausa_entre)} entre episodios…")
+        mostrado = None
+        while True:
+            self.punto_control()
+            quedan = fin_anterior + self.pausa_entre - time.monotonic()
+            if quedan <= 0:
+                break
+            if int(quedan) != mostrado:
+                mostrado = int(quedan)
+                self.notificar("archivo", None, f"⏳ Siguiente descarga en {formato_duracion(mostrado + 1)}")
+            time.sleep(0.2)
+        self.notificar("archivo", 0, "")
+        self._aplicar_cookies_pendientes()
 
     # --- fases ---------------------------------------------------------------
     def listar_episodios(self, conocidos=None):
@@ -1418,7 +1562,7 @@ class DescargadorCanal:
         pendientes = sum(1 for t in self.trabajos
                          if t["id"] in hechos and not self.indice.completa(t["id"], self.portadas))
         if pendientes:
-            self.log(f"📋 {pendientes} episodios ya descargados se añadirán a la lista "
+            self.log(f"📋 {pendientes} episodios ya descargados se completarán en la lista "
                      "(hay que abrir su ficha: tardará un poco más esta vez).")
 
         cola = deque(self.trabajos)
@@ -1449,6 +1593,90 @@ class DescargadorCanal:
                     else:
                         self._pausar_por_caducidad(seguidos, cola)
                         seguidos, umbral = [], AVISO_SIN_ACCESO
+
+    # --- completar datos sin descargar audio -----------------------------------
+    def _faltan_datos(self, f):
+        """Nombres de los datos que le faltan a una fila de la lista."""
+        faltan = [c for c in ("Título", "Fecha publicación", "Duración", "Descripción", "URL portada") if not f[c]]
+        if self.portadas and f["Portada"] != SIN_PORTADA and (
+                not f["Portada"] or not (self.destino / f["Portada"]).exists()):
+            faltan.append("Portada")
+        if f["Portada"] == SIN_PORTADA and "URL portada" in faltan:
+            faltan.remove("URL portada")
+        if f["Estado"] == ESTADO_OK and not f["Archivo"]:
+            faltan.append("Archivo")
+        return faltan
+
+    def completar_datos(self):
+        """Abre en iVoox la ficha de cada episodio con huecos y los rellena. No descarga audio."""
+        self.stats["incompletos"] = 0
+        try:
+            self._logf = open(self.destino / ARCHIVO_LOG, "a", encoding="utf-8")
+        except OSError:
+            self._logf = None
+        self._escribir_log("===== Completar datos =====")
+        self.indice = IndiceEpisodios(self.destino, self.log)
+        try:
+            self._completar_datos()
+        finally:  # también al pulsar Finalizar o si algo falla
+            self.indice.exportar(forzar=True)
+            if self.indice.ruta:
+                self.log(f"📋 Lista de episodios: {self.indice.ruta}")
+            if self._logf:
+                self._logf.close()
+                self._logf = None
+
+    def _completar_datos(self):
+        pendientes = [f for f in self.indice.ordenadas() if self._faltan_datos(f)]
+        completas = len(self.indice.filas) - len(pendientes)
+        self.stats["omitidos"] = completas
+        if not pendientes:
+            self.log("✔️ No falta ningún dato en la lista.", "green")
+            return
+        self.log(f"🧩 {len(pendientes)} episodios con datos por completar ({completas} ya estaban completos).", "green")
+        self._portada_canal_si_falta()
+        self.http.calentar()
+        fallos_seguidos = 0
+        for k, f in enumerate(pendientes, start=1):
+            self.punto_control()
+            self._aplicar_cookies_pendientes()
+            self.notificar("total", k, len(pendientes))
+            audio_id, antes = f["ID iVoox"], dict(f)
+            t = {"id": audio_id, "numero": int(f["Número"]) if f["Número"].isdigit() else 0,
+                 "url": f["URL episodio"] or f"https://go.ivoox.com/rf/{audio_id}", "titulo": f["Título"]}
+            info, html = self._ficha(t, f"{k}/{len(pendientes)}")
+            if not html:
+                self.stats["errores"] += 1
+                fallos_seguidos += 1
+                if fallos_seguidos >= 5:
+                    raise RuntimeError("iVoox no responde (5 fallos seguidos). Lo completado ya está guardado: "
+                                       "vuelve a intentarlo dentro de unos minutos.")
+                self.esperar(2, 4)
+                continue
+            fallos_seguidos = 0
+            titulo = info["titulo"] if info["titulo"] != f"audio_{audio_id}" else None
+            nuevos = {"Título": titulo, "Fecha publicación": info["fecha"], "Duración": info["duracion"],
+                      "Descripción": info["descripcion"], "URL episodio": t["url"],
+                      "Mecenas": MECENAS_SI if info["de_pago"] else None}
+            if "Portada" in self._faltan_datos(f) or not f["URL portada"]:
+                f["Portada"] = f["Portada"] if f["Portada"] and (self.destino / f["Portada"]).exists() else ""
+                nuevos.update(self._portada(audio_id, info, html))
+            if f["Estado"] == ESTADO_OK and not f["Archivo"] and titulo:
+                nuevos["Archivo"] = self._buscar_archivo(t, info) or None
+            # solo se rellenan huecos: lo que ya había no se toca
+            self.indice.anotar(audio_id, **{c: v for c, v in nuevos.items() if not f[c]})
+            fila = self.indice.filas[audio_id]
+            puestos = [c for c in CAMPOS if fila[c] and fila[c] != antes[c]]
+            quedan = self._faltan_datos(fila)
+            self.stats["ok" if puestos else "incompletos"] += 1
+            detalle = ("Completado: " + ", ".join(puestos) if puestos
+                       else "iVoox no ofrece: " + ", ".join(quedan))
+            self.log(f"{'✔️' if puestos else '⚠️'} [{k}/{len(pendientes)}] {fila['Título'] or audio_id} — {detalle}")
+            self._avisar("ep_fin", t, fila["Título"] or audio_id, fila["Estado"], detalle, fila["Portada"])
+            self.indice.guardar()
+            if self.indice.sin_exportar >= EXPORTAR_CADA:
+                self.indice.exportar()
+            self.esperar(0.8, 1.8)
 
     def _preparar_trabajos(self, hechos):
         """Lista lo que hay que bajar y lo numera. Canal: 1 = el más antiguo. Lista: su orden."""
@@ -1690,12 +1918,14 @@ class DescargadorCanal:
                 self.indice.anotar(audio_id, **{"Número": t["numero"], "URL episodio": t["url"]})
                 return "omitido"
             info, html = self._ficha(t, pos)
+            if not html and audio_id in self.indice.filas:   # sin conexión: no pisar lo que ya había
+                return "omitido"
             archivo = self._buscar_archivo(t, info)
             portada = self._portada(audio_id, info, html)
             self.indice.anotar(audio_id, **{
                 "Número": t["numero"], "Título": info["titulo"], "Fecha publicación": info["fecha"],
                 "Duración": info["duracion"], "Mecenas": MECENAS_SI if info["de_pago"] else "",
-                "Estado": ESTADO_OK, "Detalle": "",
+                "Descripción": info["descripcion"], "Estado": ESTADO_OK, "Detalle": "",
                 "Archivo": archivo or None, "URL episodio": t["url"]}, **portada)
             self.log(f"📋 [{pos}] Ya descargado, añadido a la lista: {info['titulo']}")
             self._avisar("ep_fin", t, info["titulo"], ESTADO_OK, "Ya estaba descargado",
@@ -1712,7 +1942,7 @@ class DescargadorCanal:
         ruta = self.destino / f"{self._nombre_archivo(t, info, nombres_usados)}.mp3"
         datos = {"Número": t["numero"], "Título": titulo, "Fecha publicación": info["fecha"],
                  "Duración": info["duracion"], "Mecenas": MECENAS_SI if info["de_pago"] else "",
-                 "URL episodio": t["url"],
+                 "URL episodio": t["url"], "Descripción": info["descripcion"],
                  **self._portada(audio_id, info, html_ep)}
 
         if ruta.exists():
@@ -1731,6 +1961,7 @@ class DescargadorCanal:
             # iVoox solo ofrece un fragmento: no se descarga para no guardarlo como si fuera completo
             error, denegado = PermissionError("iVoox solo ofrece una muestra del episodio"), True
         else:
+            self.esperar_turno()
             self.log(f"⬇️  [{pos}] {titulo}", "green")
             self._avisar("ep_inicio", t, titulo, portada=self.indice.filas.get(audio_id, {}).get("Portada")
                          or datos.get("Portada"))
@@ -1754,6 +1985,7 @@ class DescargadorCanal:
                             self.esperar(2, 4)
                 if error is None:
                     break
+            self.reloj["fin"] = time.monotonic()
 
         if error is not None:
             self.fallidos.append(t)
@@ -2115,7 +2347,7 @@ try:
 except ImportError:
     PILImg = None
 
-VERSION = "1.0"
+VERSION = "1.1"
 NOMBRE_APP = "PodArca"
 LEMA = "Tus podcasts, a salvo."
 ICONO_ICO = "podarca.ico"
@@ -2520,6 +2752,10 @@ class App(BaseVentana):
         self.portadas_var = tk.BooleanVar(value=True)
         self.recordar_var = tk.BooleanVar(value=True)
         self.navegador_var = tk.StringVar(value="Firefox")
+        self.espera_var = tk.StringVar(value=ESPERAS[0])
+        self.al_terminar_var = tk.StringVar(value=AL_TERMINAR[0])   # no se guarda: siempre empieza así
+        self.reloj = {}
+        self.dlg_apagado = None
 
     def _construir(self):
         self.grid_columnconfigure(1, weight=1)
@@ -2562,6 +2798,22 @@ class App(BaseVentana):
                               text_color=C["suave"], command=lambda c=clave: self._mostrar(c))
             b.grid(row=fila, column=0, sticky="ew", padx=16, pady=(28 if fila == 2 else 4, 0))
             self.nav[clave] = b
+
+        # ritmo de descarga y qué hacer al acabar
+        op = ctk.CTkFrame(lat, fg_color="transparent")
+        op.grid(row=5, column=0, sticky="sew", padx=16, pady=(0, 14))
+        estilo = dict(height=34, corner_radius=12, fg_color=C["tarjeta2"], button_color=C["borde"],
+                      button_hover_color=C["violeta"], dropdown_fg_color=C["tarjeta2"], text_color=C["texto"],
+                      font=self.F(13), dropdown_font=self.F(13))
+        ctk.CTkLabel(op, text="Espera entre episodios (min)", font=self.F(11), text_color=C["suave"]).pack(anchor="w")
+        self.combo_espera = ctk.CTkComboBox(op, values=ESPERAS, variable=self.espera_var,
+                                            command=lambda _v: self._cambio_espera(), border_width=1,
+                                            border_color=C["borde"], **estilo)
+        self.combo_espera.pack(fill="x", pady=(2, 10))
+        for evento in ("<Return>", "<FocusOut>"):
+            self.combo_espera.bind(evento, lambda e: self._cambio_espera())
+        ctk.CTkLabel(op, text="Al terminar", font=self.F(11), text_color=C["suave"]).pack(anchor="w")
+        ctk.CTkOptionMenu(op, values=AL_TERMINAR, variable=self.al_terminar_var, **estilo).pack(fill="x", pady=(2, 0))
 
         # estado de la sesión de mecenas, abajo
         chip = ctk.CTkFrame(lat, fg_color=C["tarjeta"], corner_radius=14,
@@ -2671,6 +2923,8 @@ class App(BaseVentana):
         acciones.grid(row=3, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 16))
         acciones.grid_columnconfigure(1, weight=1)
         self._interruptor(acciones, "Solo novedades", self.novedades_var).grid(row=0, column=0, sticky="w")
+        self.btn_completar = self._boton(acciones, "🧩  Completar datos del Excel", self._completar_datos, width=230)
+        self.btn_completar.grid(row=0, column=1, sticky="e", padx=12)
         self.btn_descargar = self._boton(acciones, "Descargar  →", self._iniciar, principal=True, width=220)
         self.btn_descargar.grid(row=0, column=2, sticky="e")
 
@@ -2818,6 +3072,8 @@ class App(BaseVentana):
                         text_color=C["suave"]).pack(side="left", expand=True, fill="x")
             fila.pack_configure(pady=(8, 6))
             self._boton(t, "↻  Actualizar Excel", lambda c=carpeta: self._actualizar_excel(Path(c)),
+                        height=30).pack(fill="x", padx=16, pady=(0, 6))
+            self._boton(t, "🧩  Completar datos", lambda c=carpeta: self._completar_datos(Path(c)),
                         height=30).pack(fill="x", padx=16, pady=(0, 16))
 
     def _actualizar_canal(self, carpeta, info):
@@ -3284,6 +3540,95 @@ class App(BaseVentana):
             self._reanudar_tras_login = True
             self._iniciar_sesion()
 
+    # --- ritmo y apagado -----------------------------------------------------
+    def _espera_actual(self):
+        try:
+            self._espera_valida = leer_espera(self.espera_var.get())
+        except ValueError:
+            pass
+        return getattr(self, "_espera_valida", 0)
+
+    def _cambio_espera(self):
+        try:
+            segundos = leer_espera(self.espera_var.get())
+        except ValueError:
+            return                              # a medio escribir: se avisa al empezar
+        if self.descargador:
+            self.descargador.pausa_entre = segundos      # vale también para la descarga en curso
+
+    def _cuenta_atras(self, accion, segundos=CUENTA_ATRAS):
+        """Ventana con cuenta atrás antes de apagar o hibernar."""
+        dlg = self.dlg_apagado = ctk.CTkToplevel(self)
+        dlg.title(f"{accion} el equipo")
+        dlg.configure(fg_color=C["fondo"])
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        caja = self._tarjeta(dlg)
+        caja.pack(padx=16, pady=16)
+        lbl = ctk.CTkLabel(caja, text="", font=self.F(15, "bold"), text_color=C["texto"], width=380)
+        lbl.pack(padx=18, pady=(18, 6))
+        ctk.CTkLabel(caja, text="La tarea ha terminado.", font=self.F(12), text_color=C["suave"]).pack()
+        estado = {"quedan": segundos, "tarea": None}
+
+        def cerrar():
+            if estado["tarea"]:
+                dlg.after_cancel(estado["tarea"])
+            self.dlg_apagado = None
+            dlg.destroy()
+
+        def cancelar():
+            cerrar()
+            self.al_terminar_var.set(AL_TERMINAR[0])
+            self._log(f"✋ Cancelado: el equipo no se va a {accion.lower()}.")
+
+        def ejecutar():
+            cerrar()
+            self.al_terminar_var.set(AL_TERMINAR[0])    # al volver de hibernar no se repite
+            self._guardar_config()
+            self._log(f"⏻ {accion} el equipo…")
+            try:
+                apagar_o_hibernar(accion)
+            except (OSError, subprocess.SubprocessError) as e:
+                self._log(f"❌ No se pudo {accion.lower()}: {e}", "error")
+                ayuda = ("\n\n¿Está activada la hibernación? Se activa con «powercfg /h on» "
+                         "en un terminal de administrador.") if accion == "Hibernar" else ""
+                messagebox.showerror(NOMBRE_APP, f"No se pudo {accion.lower()} el equipo:\n{e}{ayuda}")
+
+        def tic():
+            if estado["quedan"] <= 0:
+                estado["tarea"] = None
+                ejecutar()
+                return
+            lbl.configure(text=f"{accion} el equipo en {estado['quedan']} s")
+            estado["quedan"] -= 1
+            estado["tarea"] = dlg.after(1000, tic)
+
+        botones = ctk.CTkFrame(caja, fg_color="transparent")
+        botones.pack(fill="x", padx=18, pady=16)
+        self._boton(botones, "Cancelar", cancelar, principal=True, height=38).pack(side="left", fill="x", expand=True)
+        self._boton(botones, f"{accion} ahora", ejecutar, width=140, height=38).pack(side="left", padx=(8, 0))
+        dlg.protocol("WM_DELETE_WINDOW", cancelar)
+        tic()
+        self.update_idletasks()                      # centrada sobre la ventana principal
+        dlg.geometry(f"+{self.winfo_rootx() + max(0, self.winfo_width() // 2 - 220)}"
+                     f"+{self.winfo_rooty() + max(0, self.winfo_height() // 2 - 90)}")
+
+        def bloquear():
+            try:
+                dlg.lift()
+                dlg.grab_set()
+            except tk.TclError:
+                pass
+        dlg.after(200, bloquear)
+
+    def _al_acabar(self, cancelado):
+        """Si se pidió apagar o hibernar y no se ha detenido a mano, inicia la cuenta atrás."""
+        accion = self.al_terminar_var.get()
+        if cancelado or accion == AL_TERMINAR[0]:
+            return False
+        self._cuenta_atras(accion)
+        return True
+
     # --- configuración -------------------------------------------------------
     def _cargar_config(self):
         cfg = cargar_config()
@@ -3298,6 +3643,11 @@ class App(BaseVentana):
             var.set(bool(cfg.get(clave, defecto)))
         if cfg.get("navegador") in ("Firefox", "Chrome", "Edge", "Brave", "Opera"):
             self.navegador_var.set(cfg["navegador"])
+        try:
+            leer_espera(str(cfg.get("espera") or ""))
+            self.espera_var.set(str(cfg.get("espera") or ESPERAS[0]))
+        except ValueError:
+            pass
         if isinstance(cfg.get("biblioteca"), dict):
             self.biblioteca = {k: v for k, v in cfg["biblioteca"].items()
                                if isinstance(v, dict) and (v.get("url") or v.get("tipo") == "episodios")}
@@ -3312,6 +3662,7 @@ class App(BaseVentana):
             "etiquetar": self.etiquetar_var.get(),
             "portadas": self.portadas_var.get(),
             "navegador": self.navegador_var.get(),
+            "espera": self.espera_var.get(),
             "biblioteca": self.biblioteca,
         })
 
@@ -3430,6 +3781,12 @@ class App(BaseVentana):
                 "filtro": None, "motivo": None, "novedades": self.novedades_var.get()}
 
     def _empezar_cola(self, cola):
+        try:
+            leer_espera(self.espera_var.get())
+        except ValueError as e:
+            messagebox.showwarning("Espera entre episodios", str(e))
+            return
+        self.reloj = {}                     # la primera descarga no espera
         self.cola_trabajos = list(cola)
         self.total_cola = len(cola)
         self.hechos_cola = []
@@ -3585,11 +3942,42 @@ class App(BaseVentana):
         if messagebox.askyesno(NOMBRE_APP, f"Lista actualizada con {n} episodios:\n{ruta}{aviso}\n\n¿Abrirla ahora?"):
             self._abrir_lista()
 
+    def _completar_datos(self, carpeta=None):
+        """Va a iVoox a por los datos que faltan en la lista de una carpeta, sin descargar audio."""
+        if self.hilo and self.hilo.is_alive():
+            messagebox.showinfo(NOMBRE_APP, "Espera a que termine la tarea en curso.")
+            return
+        carpeta = Path(carpeta) if carpeta else self._carpeta_actual()
+        hay = lambda c: c and ((c / ARCHIVO_DATOS).exists() or (c / ARCHIVO_CSV).exists())
+        if not hay(carpeta):
+            inicial = carpeta if carpeta and carpeta.exists() else (carpeta.parent if carpeta else "")
+            elegida = filedialog.askdirectory(title="Elige la carpeta del canal (la que contiene los MP3)",
+                                              initialdir=str(inicial))
+            if not elegida:
+                return
+            carpeta = Path(elegida)
+            if not hay(carpeta):
+                messagebox.showwarning(NOMBRE_APP, "En esa carpeta no hay datos de episodios.\n\n"
+                                       "Elige la carpeta de un canal descargado con este programa.")
+                return
+        info = self.biblioteca.get(str(carpeta), {})
+        self._mostrar("descargar")
+        self.cola_trabajos = [{"tipo": info.get("tipo") or "canal", "url": info.get("url") or "", "urls": None,
+                               "destino": carpeta, "nombre": info.get("nombre", ""), "trabajos": None,
+                               "filtro": None, "motivo": None, "completar": True}]
+        self.total_cola, self.hechos_cola = 1, []      # los fallidos pendientes de reintento se conservan
+        self._limpiar_lista()
+        self.log_text.delete("1.0", tk.END)
+        self._siguiente_trabajo()
+
     def _lanzar(self, trabajo):
         self.stop_event.clear()
         self.pause_event.clear()
         destino = trabajo["destino"]
         etiqueta = {"canal": "Canal", "lista": "Lista", "episodios": "Episodios sueltos"}[trabajo["tipo"]]
+        completar = trabajo.get("completar", False)
+        if completar:
+            etiqueta = "Completar datos"
         self._log(f"\n━━━ {etiqueta}: {trabajo['nombre'] or trabajo['url'] or destino.name} ━━━", "green")
         self._log(f"📁 Destino: {destino}")
         if trabajo.get("filtro"):
@@ -3603,9 +3991,10 @@ class App(BaseVentana):
 
         clave = str(destino)
         previo = self.biblioteca.get(clave, {})
-        self.biblioteca[clave] = {"url": trabajo["url"], "tipo": trabajo["tipo"],
-                                  "nombre": previo.get("nombre") or trabajo["nombre"] or destino.name}
-        self._guardar_config()
+        if not completar:
+            self.biblioteca[clave] = {"url": trabajo["url"], "tipo": trabajo["tipo"],
+                                      "nombre": previo.get("nombre") or trabajo["nombre"] or destino.name}
+            self._guardar_config()
 
         descargador = DescargadorCanal(
             trabajo["url"], destino, lambda *d: self.cola.put(d),
@@ -3615,18 +4004,22 @@ class App(BaseVentana):
             trabajos=trabajo["trabajos"], nombre_canal=trabajo["nombre"],
             portadas=self.portadas_var.get(), solo_novedades=trabajo.get("novedades", True),
             tipo=trabajo["tipo"], urls_episodios=trabajo["urls"], filtro=trabajo.get("filtro"),
-            motivo=trabajo.get("motivo") or "reintento")
+            motivo=trabajo.get("motivo") or "reintento",
+            pausa_entre=0 if completar else self._espera_actual(), reloj=self.reloj)
         self.descargador = descargador
         self.ultimo = dict(trabajo, canal=trabajo["nombre"], lista=None)
 
         def tarea():
             cancelado, error = False, None
             try:
-                descargador.ejecutar()
+                mantener_despierto(True)
+                descargador.completar_datos() if completar else descargador.ejecutar()
             except DescargaCancelada:
                 cancelado = True
             except Exception as e:
                 error = e
+            finally:
+                mantener_despierto(False)
             self.cola.put(("fin", descargador.stats, str(destino), cancelado, error))
 
         self.hilo = threading.Thread(target=tarea, daemon=True)
@@ -3650,11 +4043,12 @@ class App(BaseVentana):
 
     def _estado_botones(self, descargando):
         self.btn_descargar.configure(state="disabled" if descargando else "normal",
-                                     text="Descargando…" if descargando else "Descargar  →")
+                                     text="Trabajando…" if descargando else "Descargar  →")
         self.btn_pausar.configure(state="normal" if descargando else "disabled", text="⏸  Pausar")
         self.btn_finalizar.configure(state="normal" if descargando else "disabled")
         self.btn_excel.configure(state="disabled" if descargando else "normal")
         self.btn_elegir.configure(state="disabled" if descargando else "normal")
+        self.btn_completar.configure(state="disabled" if descargando else "normal")
         if descargando:
             for b in (self.btn_reintentar, self.btn_abrir, self.btn_carpeta):
                 b.configure(state="disabled")
@@ -3739,7 +4133,8 @@ class App(BaseVentana):
         if self.descargador and (self.hilo and self.hilo.is_alive()):
             for k in base:
                 base[k] += self.descargador.stats.get(k, 0)
-        partes = [f"✓ {base['ok']} nuevos"]
+        completar = bool(self.ultimo and self.ultimo.get("completar"))
+        partes = [f"✓ {base['ok']} {'completados' if completar else 'nuevos'}"]
         if base["omitidos"]:
             partes.append(f"{base['omitidos']} ya estaban")
         if base["sin_acceso"]:
@@ -3753,7 +4148,7 @@ class App(BaseVentana):
         if d and self.ultimo:
             self.ultimo["canal"] = d.nombre_canal
             self.ultimo["lista"] = d.indice.ruta if d.indice else None
-            if d.nombre_canal:
+            if d.nombre_canal and not self.ultimo.get("completar"):
                 entrada = self.biblioteca.setdefault(str(self.ultimo["destino"]),
                                                      {"url": self.ultimo["url"], "tipo": self.ultimo["tipo"]})
                 entrada["nombre"] = d.nombre_canal
@@ -3774,6 +4169,28 @@ class App(BaseVentana):
             self.cola_trabajos = []
         self._fin_de_cola()
 
+    def _fin_completar(self):
+        trabajo, stats, cancelado, error = self.hechos_cola[-1]
+        resumen = (f"Completados: {stats['ok']}   Ya estaban completos: {stats['omitidos']}   "
+                   f"Sin datos nuevos: {stats.get('incompletos', 0)}   Errores: {stats['errores']}")
+        self._contar(None, None)
+        apagando = self._al_acabar(cancelado)
+        if error:
+            self.ahora_titulo.configure(text="Terminado con errores")
+            self._log(f"{resumen}", "error")
+            if not apagando:
+                messagebox.showerror(NOMBRE_APP, f"{resumen}\n\n{error}")
+            return
+        self.ahora_titulo.configure(text="Detenido" if cancelado else "¡Listo!")
+        self._log(f"\n{'🛑 Detenido por el usuario.' if cancelado else '✔️ Datos completados.'}\n{resumen}",
+                  "error" if cancelado else "green")
+        if not cancelado:
+            self.barra_total.set(1)
+            if not self.filas:
+                self.lista_vacia.configure(text="No faltaba ningún dato.")
+            if not apagando:
+                messagebox.showinfo(NOMBRE_APP, resumen)
+
     def _fin_de_cola(self):
         self._estado_botones(descargando=False)
         n = sum(len(f) for _, f in self.fallidos)
@@ -3783,6 +4200,9 @@ class App(BaseVentana):
         self.btn_carpeta.configure(state="normal")
         self.barra_archivo.set(0)
         self.lbl_archivo.configure(text="")
+        if self.hechos_cola and self.hechos_cola[-1][0].get("completar"):
+            self._fin_completar()
+            return
         total = {"ok": 0, "omitidos": 0, "sin_acceso": 0, "errores": 0, "filtrados": 0}
         cancelado, errores = False, []
         for trabajo, stats, canc, err in self.hechos_cola:
@@ -3798,9 +4218,12 @@ class App(BaseVentana):
             resumen += f"   Fuera de lo pedido: {total['filtrados']}"
         if len(self.hechos_cola) > 1:
             resumen = f"{len(self.hechos_cola)} descargas de la cola.\n" + resumen
+        apagando = self._al_acabar(cancelado)
         if errores:
             self.ahora_titulo.configure(text="Terminado con errores")
-            messagebox.showerror(NOMBRE_APP, resumen + "\n\n" + "\n".join(errores))
+            self._log(resumen + "\n" + "\n".join(errores), "error")
+            if not apagando:
+                messagebox.showerror(NOMBRE_APP, resumen + "\n\n" + "\n".join(errores))
         elif cancelado:
             self.ahora_titulo.configure(text="Descarga detenida")
             self._log(f"🛑 Descarga detenida por el usuario.\n{resumen}", "error")
@@ -3810,7 +4233,8 @@ class App(BaseVentana):
             self._log(f"\n✔️ Descarga completada.\n{resumen}", "green")
             if not self.filas:
                 self.lista_vacia.configure(text="No había episodios nuevos: todo estaba al día.")
-            messagebox.showinfo(NOMBRE_APP, resumen)
+            if not apagando:
+                messagebox.showinfo(NOMBRE_APP, resumen)
 
 def main():
     if ctk is None:
